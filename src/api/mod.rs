@@ -1,5 +1,6 @@
 pub mod cleanup_policy;
 pub mod delete_versions;
+mod index_status;
 mod upload;
 
 use crate::config::Config;
@@ -180,6 +181,9 @@ pub(crate) async fn regenerate_repo_db(storage: &Storage, repo: &str, arch: &str
 
     // Database files go in os/{arch}/ for URL compatibility
     let db_dir = storage.db_dir(repo, arch)?;
+    tokio::fs::create_dir_all(&db_dir)
+        .await
+        .map_io_err(&db_dir)?;
 
     // Group packages by name and keep only the latest version of each
     let latest_packages = select_latest_versions(packages);
@@ -227,7 +231,7 @@ pub(crate) async fn regenerate_repo_db(storage: &Storage, repo: &str, arch: &str
 }
 
 /// Select only the latest version of each package
-fn select_latest_versions(packages: Vec<Package>) -> Vec<Package> {
+pub(crate) fn select_latest_versions(packages: Vec<Package>) -> Vec<Package> {
     use std::collections::HashMap;
 
     let mut latest_by_name: HashMap<String, Package> = HashMap::new();
@@ -270,6 +274,8 @@ fn compare_versions(v1: &str, v2: &str) -> std::cmp::Ordering {
         schemas(
             Package,
             PackageQuery,
+            index_status::IndexStatusQuery,
+            index_status::IndexStatusResponse,
             upload::InitiateUploadRequest,
             upload::InitiateUploadResponse,
             upload::UploadChunkResponse,
@@ -298,6 +304,7 @@ pub fn create_api_router(state: Arc<AppState>) -> OpenApiRouter {
     OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(list_packages))
         .routes(routes!(delete_package))
+        .routes(routes!(index_status::package_index_status))
         .routes(routes!(rebuild_db))
         .route(
             "/packages/{name}/versions/delete",

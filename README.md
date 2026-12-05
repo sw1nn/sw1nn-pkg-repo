@@ -153,6 +153,15 @@ curl -X POST http://localhost:3000/api/packages \
   -F "arch=x86_64"
 ```
 
+### Upload with the CLI
+
+```bash
+sw1nn-pkg-ctl upload my-package-1.0.0-1-x86_64.pkg.tar.zst
+
+# Block until the server has indexed the upload and it can be installed
+sw1nn-pkg-ctl upload --wait-for-indexed my-package-1.0.0-1-x86_64.pkg.tar.zst
+```
+
 ### List Packages
 
 ```bash

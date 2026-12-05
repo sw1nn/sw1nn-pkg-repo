@@ -14,6 +14,7 @@ use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::time::{Duration, Instant};
 use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -24,6 +25,8 @@ use sw1nn_pkg_repo::models::Package;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const BIN_NAME: &str = env!("CARGO_BIN_NAME");
 const DEFAULT_CHUNK_SIZE: usize = 1024 * 1024; // 1 MiB
+const DEFAULT_INDEX_WAIT_SECS: u64 = 300;
+const INDEX_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Parser, Debug)]
 #[command(name = BIN_NAME)]
@@ -61,6 +64,16 @@ enum Commands {
         /// Path(s) to package file(s) (.pkg.tar.zst)
         #[arg(value_hint = ValueHint::FilePath)]
         package_files: Vec<String>,
+        /// Wait until the server has indexed the upload and it is installable
+        #[arg(long)]
+        wait_for_indexed: bool,
+        /// Maximum seconds to wait for indexing (requires --wait-for-indexed)
+        #[arg(
+            long,
+            requires = "wait_for_indexed",
+            default_value_t = DEFAULT_INDEX_WAIT_SECS
+        )]
+        wait_timeout: u64,
     },
     /// Delete package version(s) from the repository
     Delete {
@@ -236,6 +249,12 @@ struct ChunkInfo {
     checksum: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct IndexStatusResponse {
+    indexed: bool,
+    will_index: bool,
+}
+
 #[derive(Debug, Serialize)]
 struct DeleteVersionsRequest {
     versions: Vec<String>,
@@ -278,8 +297,19 @@ async fn main() {
 
     // Handle subcommands or backwards-compatible positional args
     match args.command {
-        Some(Commands::Upload { package_files }) => {
-            run_upload(&client, &base_url, package_files).await;
+        Some(Commands::Upload {
+            package_files,
+            wait_for_indexed,
+            wait_timeout,
+        }) => {
+            run_upload(
+                &client,
+                &base_url,
+                package_files,
+                wait_for_indexed,
+                Duration::from_secs(wait_timeout),
+            )
+            .await;
         }
         Some(Commands::Replace { package_file, repo }) => {
             run_replace(&client, &base_url, &package_file, repo).await;
@@ -332,7 +362,13 @@ async fn main() {
     }
 }
 
-async fn run_upload(client: &ApiClient, base_url: &str, package_files: Vec<String>) {
+async fn run_upload(
+    client: &ApiClient,
+    base_url: &str,
+    package_files: Vec<String>,
+    wait_for_indexed: bool,
+    wait_timeout: Duration,
+) {
     if package_files.is_empty() {
         tracing::error!("No package files specified");
         process::exit(1);
@@ -341,6 +377,8 @@ async fn run_upload(client: &ApiClient, base_url: &str, package_files: Vec<Strin
     let total_files = package_files.len();
     let mut successful_uploads = 0;
     let mut failed_uploads = 0;
+    let mut indexed_uploads = 0;
+    let mut index_failures = 0;
 
     tracing::info!("Uploading {total_files} package(s) to {base_url}");
 
@@ -378,6 +416,32 @@ async fn run_upload(client: &ApiClient, base_url: &str, package_files: Vec<Strin
             Ok(package) => {
                 print_upload_success(&package, index + 1, total_files);
                 successful_uploads += 1;
+
+                if wait_for_indexed {
+                    tracing::info!(
+                        "[{}/{}] Waiting up to {}s for {} to be indexed...",
+                        index + 1,
+                        total_files,
+                        wait_timeout.as_secs(),
+                        package.filename
+                    );
+
+                    match wait_until_indexed(client, base_url, &package, wait_timeout).await {
+                        Ok(()) => {
+                            print_indexed_success(&package, index + 1, total_files);
+                            indexed_uploads += 1;
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                "[{}/{}] Index wait failed: {}",
+                                index + 1,
+                                total_files,
+                                e
+                            );
+                            index_failures += 1;
+                        }
+                    }
+                }
             }
             Err(e) => {
                 tracing::error!("[{}/{}] Upload failed: {}", index + 1, total_files, e);
@@ -394,11 +458,20 @@ async fn run_upload(client: &ApiClient, base_url: &str, package_files: Vec<Strin
         "  Successful:        {}",
         successful_uploads.to_string().green()
     );
+    if wait_for_indexed {
+        println!(
+            "  Indexed:           {}",
+            indexed_uploads.to_string().green()
+        );
+        if index_failures > 0 {
+            println!("  Index failures:    {}", index_failures.to_string().red());
+        }
+    }
     println!("  Failed:            {}", failed_uploads.to_string().red());
     println!("{}", "=".repeat(50));
     println!();
 
-    if failed_uploads > 0 {
+    if failed_uploads > 0 || index_failures > 0 {
         process::exit(1);
     }
 }
@@ -1040,6 +1113,91 @@ fn format_version(version: &str) -> String {
     }
 }
 
+/// Poll the server until the uploaded package is present in the repository
+/// database, or until `timeout` expires.
+async fn wait_until_indexed(
+    client: &ApiClient,
+    base_url: &str,
+    package: &Package,
+    timeout: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        match fetch_index_status(client, base_url, package).await {
+            Ok(status) if status.indexed => return Ok(()),
+            Ok(status) if !status.will_index => {
+                return Err(format!(
+                    "{} {} is not the latest version for its architecture, so it will not be indexed",
+                    package.name, package.version
+                )
+                .into());
+            }
+            Ok(_) => {}
+            Err(IndexCheckError::Fatal(message)) => return Err(message.into()),
+            Err(IndexCheckError::Retry(e)) => {
+                tracing::debug!(error = %e, "Index status check failed; retrying")
+            }
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "timed out after {}s waiting for {} to be indexed",
+                timeout.as_secs(),
+                package.filename
+            )
+            .into());
+        }
+        tokio::time::sleep(INDEX_POLL_INTERVAL.min(remaining)).await;
+    }
+}
+
+/// Why an index-status request did not produce an answer.
+enum IndexCheckError {
+    /// Worth retrying, for example a network error or a 5xx response.
+    Retry(Box<dyn std::error::Error>),
+    /// The request will not succeed on a later attempt.
+    Fatal(String),
+}
+
+async fn fetch_index_status(
+    client: &ApiClient,
+    base_url: &str,
+    package: &Package,
+) -> Result<IndexStatusResponse, IndexCheckError> {
+    let mut url = reqwest::Url::parse(&format!(
+        "{base_url}/api/packages/{}/index-status",
+        package.name
+    ))
+    .map_err(|e| IndexCheckError::Fatal(format!("Invalid repository URL: {e}")))?;
+    url.query_pairs_mut()
+        .append_pair("version", &package.version)
+        .append_pair("repo", &package.repo)
+        .append_pair("arch", &package.arch);
+
+    let response = client
+        .send(client.get(url))
+        .await
+        .map_err(|e| IndexCheckError::Retry(Box::new(e)))?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        let message = format!("Failed to check index status - HTTP {status}: {body}");
+        return Err(if status.is_client_error() {
+            IndexCheckError::Fatal(message)
+        } else {
+            IndexCheckError::Retry(Box::new(std::io::Error::other(message)))
+        });
+    }
+
+    response
+        .json::<IndexStatusResponse>()
+        .await
+        .map_err(|e| IndexCheckError::Retry(Box::new(e)))
+}
+
 /// Upload a package using the simple (non-chunked) API
 async fn upload_chunked(
     client: &ApiClient,
@@ -1421,6 +1579,20 @@ fn format_expiry(unix_ts: i64) -> String {
     chrono::DateTime::from_timestamp(unix_ts, 0)
         .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
         .unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// Print success message once an uploaded package is indexed.
+fn print_indexed_success(package: &Package, index: usize, total: usize) {
+    println!(
+        "\n{}",
+        format!(
+            "[{}/{}] ✓ {} is indexed and available for installation",
+            index, total, package.name
+        )
+        .green()
+        .bold()
+    );
+    println!();
 }
 
 /// Print success message for uploaded package

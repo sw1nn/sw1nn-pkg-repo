@@ -2,6 +2,7 @@ use crate::error::{Error, Result, ResultIoExt};
 use crate::models::{Package, PkgInfo};
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use std::io::Read;
 use std::path::Path;
 use tar::Builder;
 use tokio::fs;
@@ -275,4 +276,35 @@ pub async fn generate_files_db(
     .map_err(|e| std::io::Error::other(format!("Task join error: {}", e)))??;
 
     Ok(())
+}
+
+/// Return whether a generated repository database lists `filename`.
+///
+/// The database is rewritten in place, so a read that races with a rebuild can
+/// fail to parse. Callers that poll should treat an error as "not indexed yet"
+/// and try again.
+pub fn repo_db_contains(repo_dir: &Path, repo_name: &str, filename: &str) -> Result<bool> {
+    let db_path = repo_dir.join(format!("{repo_name}.db.tar.gz"));
+    let file = match std::fs::File::open(&db_path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).map_io_err(&db_path),
+    };
+
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    for entry in archive.entries().map_io_err(&db_path)? {
+        let mut entry = entry.map_io_err(&db_path)?;
+        let path = entry.path().map_io_err(&db_path)?;
+        if path.file_name().and_then(|name| name.to_str()) != Some("desc") {
+            continue;
+        }
+
+        let mut desc = String::new();
+        entry.read_to_string(&mut desc).map_io_err(&db_path)?;
+        if desc.starts_with(&format!("%FILENAME%\n{filename}\n")) {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
 }

@@ -161,6 +161,15 @@ fn list_packages(auth: Option<&str>) -> Request<Body> {
     build("GET", "/api/packages", auth, Body::empty())
 }
 
+fn index_status(auth: Option<&str>) -> Request<Body> {
+    build(
+        "GET",
+        "/api/packages/nonexistent/index-status?version=1.0.0-1&repo=sw1nn&arch=x86_64",
+        auth,
+        Body::empty(),
+    )
+}
+
 fn build(method: &str, uri: &str, auth: Option<&str>, body: Body) -> Request<Body> {
     let mut request = Request::builder()
         .method(method)
@@ -309,6 +318,19 @@ async fn listing_packages_needs_a_valid_token_but_no_group() -> TestResult {
     );
     assert_eq!(
         status_of(list_packages(Some(&token()))).await?,
+        StatusCode::OK
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn index_status_needs_a_valid_token_but_no_group() -> TestResult {
+    assert_eq!(
+        status_of(index_status(None)).await?,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        status_of(index_status(Some(&token()))).await?,
         StatusCode::OK
     );
     Ok(())
