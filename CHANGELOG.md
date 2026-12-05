@@ -1,6 +1,14 @@
 # Changelog
 
 - - -
+## v4.2.0 - 2026-12-05
+#### Features
+- (**ctl**) wait for uploads to be indexed - (485df7f) - Neale Swinnerton
+#### Miscellaneous Chores
+- (**just**) require good commit signatures before a release - (5cecca5) - Neale Swinnerton
+
+- - -
+
 ## v4.1.0 - 2026-10-29
 #### Features
 - (**ctl**) show upload sizes in binary units - (d9670e9) - Neale Swinnerton
