@@ -1,6 +1,12 @@
 # Changelog
 
 - - -
+## v4.2.1 - 2026-12-11
+#### Bug Fixes
+- (**ctl**) wait for indexing after all uploads complete - (f7ef073) - Neale Swinnerton
+
+- - -
+
 ## v4.2.0 - 2026-12-05
 #### Features
 - (**ctl**) wait for uploads to be indexed - (485df7f) - Neale Swinnerton
