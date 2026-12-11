@@ -379,6 +379,7 @@ async fn run_upload(
     let mut failed_uploads = 0;
     let mut indexed_uploads = 0;
     let mut index_failures = 0;
+    let mut uploaded: Vec<(usize, Package)> = Vec::new();
 
     tracing::info!("Uploading {total_files} package(s) to {base_url}");
 
@@ -418,34 +419,34 @@ async fn run_upload(
                 successful_uploads += 1;
 
                 if wait_for_indexed {
-                    tracing::info!(
-                        "[{}/{}] Waiting up to {}s for {} to be indexed...",
-                        index + 1,
-                        total_files,
-                        wait_timeout.as_secs(),
-                        package.filename
-                    );
-
-                    match wait_until_indexed(client, base_url, &package, wait_timeout).await {
-                        Ok(()) => {
-                            print_indexed_success(&package, index + 1, total_files);
-                            indexed_uploads += 1;
-                        }
-                        Err(e) => {
-                            tracing::error!(
-                                "[{}/{}] Index wait failed: {}",
-                                index + 1,
-                                total_files,
-                                e
-                            );
-                            index_failures += 1;
-                        }
-                    }
+                    uploaded.push((index + 1, package));
                 }
             }
             Err(e) => {
                 tracing::error!("[{}/{}] Upload failed: {}", index + 1, total_files, e);
                 failed_uploads += 1;
+            }
+        }
+    }
+
+    // Wait after every upload so uploads are not serialised behind index polling.
+    for (index, package) in &uploaded {
+        tracing::info!(
+            "[{}/{}] Waiting up to {}s for {} to be indexed...",
+            index,
+            total_files,
+            wait_timeout.as_secs(),
+            package.filename
+        );
+
+        match wait_until_indexed(client, base_url, package, wait_timeout).await {
+            Ok(()) => {
+                print_indexed_success(package, *index, total_files);
+                indexed_uploads += 1;
+            }
+            Err(e) => {
+                tracing::error!("[{}/{}] Index wait failed: {}", index, total_files, e);
+                index_failures += 1;
             }
         }
     }
