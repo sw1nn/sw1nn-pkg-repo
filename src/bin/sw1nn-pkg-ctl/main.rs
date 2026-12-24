@@ -439,7 +439,25 @@ async fn run_upload(
             package.filename
         );
 
-        match wait_until_indexed(client, base_url, package, wait_timeout).await {
+        let spinner = ProgressBar::new_spinner();
+        spinner.set_style(
+            ProgressStyle::default_spinner()
+                .template("{spinner:.green} [{elapsed_precise}] {msg}")
+                .unwrap_or_else(|e| {
+                    tracing::error!(error = %e, "Invalid spinner style");
+                    process::exit(1);
+                }),
+        );
+        spinner.set_message(format!(
+            "[{index}/{total_files}] Waiting for {} to be indexed...",
+            package.filename
+        ));
+        spinner.enable_steady_tick(Duration::from_millis(100));
+
+        let result = wait_until_indexed(client, base_url, package, wait_timeout).await;
+        spinner.finish_and_clear();
+
+        match result {
             Ok(()) => {
                 print_indexed_success(package, *index, total_files);
                 indexed_uploads += 1;
