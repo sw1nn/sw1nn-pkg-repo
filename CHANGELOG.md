@@ -1,6 +1,13 @@
 # Changelog
 
 - - -
+## v4.3.0 - 2026-12-26
+#### Features
+- (**config**) raise default max payload size to 2GiB - (977f9b1) - Neale Swinnerton
+- (**ctl**) show spinner while waiting for indexing - (cfdffde) - Neale Swinnerton
+
+- - -
+
 ## v4.2.1 - 2026-12-11
 #### Bug Fixes
 - (**ctl**) wait for indexing after all uploads complete - (f7ef073) - Neale Swinnerton
