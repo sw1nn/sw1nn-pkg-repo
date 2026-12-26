@@ -79,7 +79,7 @@ async fn test_chunked_upload_size_too_large() {
 
     let request_body = json!({
         "filename": "huge-pkg-1.0.0-x86_64.pkg.tar.zst",
-        "size": 2147483648u64, // 2 GiB - exceeds default 512 MiB limit
+        "size": 2147483649u64, // 2 GiB + 1 byte - exceeds default 2 GiB limit
         "has_signature": false
     });
 

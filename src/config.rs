@@ -104,7 +104,7 @@ fn default_port() -> u16 {
 }
 
 fn default_max_payload_size() -> Byte {
-    Byte::from_u64_with_unit(512, byte_unit::Unit::MiB).unwrap()
+    Byte::from_u64_with_unit(2, byte_unit::Unit::GiB).unwrap()
 }
 
 fn default_data_path() -> PathBuf {
@@ -239,6 +239,15 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn test_default_max_payload_size() {
+        let config = Config::default();
+        assert_eq!(
+            config.server.max_payload_size.as_u64(),
+            2 * 1024 * 1024 * 1024
+        );
+    }
 
     #[test]
     fn test_relative_path_converted_to_absolute() {
