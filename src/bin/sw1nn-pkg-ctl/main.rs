@@ -10,7 +10,6 @@ use colored::Colorize;
 use glob::Pattern;
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
-use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -19,8 +18,9 @@ use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-// Re-use the Package struct from the lib
-use sw1nn_pkg_repo::models::Package;
+// Re-use types and helpers from the lib
+use sw1nn_pkg_repo::metadata::{calculate_sha256, extract_pkginfo};
+use sw1nn_pkg_repo::models::{Package, PkgInfo};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const BIN_NAME: &str = env!("CARGO_BIN_NAME");
@@ -238,6 +238,16 @@ struct UploadChunkResponse {
     received_size: usize,
 }
 
+/// Local package metadata read before the upload starts.
+struct PreparedUpload {
+    path: PathBuf,
+    filename: String,
+    file_size: u64,
+    sha256: String,
+    signature_path: Option<PathBuf>,
+    pkginfo: PkgInfo,
+}
+
 #[derive(Debug, Serialize)]
 struct CompleteUploadRequest {
     chunks: Vec<ChunkInfo>,
@@ -410,12 +420,27 @@ async fn run_upload(
 
         tracing::info!("[{}/{}] Uploading {}", index + 1, total_files, pkg_file);
 
+        let prepared = match prepare_upload(path, index + 1, total_files).await {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                tracing::error!(
+                    "[{}/{}] Failed to read package metadata: {}",
+                    index + 1,
+                    total_files,
+                    e
+                );
+                failed_uploads += 1;
+                continue;
+            }
+        };
+        print_upload_metadata(&prepared, index + 1, total_files);
+
         // Always use chunked upload
-        let result = upload_chunked(client, base_url, path, index + 1, total_files).await;
+        let result = upload_chunked(client, base_url, &prepared, index + 1, total_files).await;
 
         match result {
             Ok(package) => {
-                print_upload_success(&package, index + 1, total_files);
+                print_upload_success(index + 1, total_files);
                 successful_uploads += 1;
 
                 if wait_for_indexed {
@@ -663,14 +688,12 @@ async fn run_replace(
 
     let filename = path.file_name().unwrap().to_string_lossy().into_owned();
 
-    // Compute SHA256 of the new file
-    tracing::info!("Calculating SHA256 of replacement file...");
-    let new_file_data = tokio::fs::read(path).await.unwrap_or_else(|e| {
-        tracing::error!(error = %e, "Failed to read file");
+    let prepared = prepare_upload(path, 1, 1).await.unwrap_or_else(|e| {
+        tracing::error!(error = %e, "Failed to read replacement package metadata");
         process::exit(1);
     });
-    let new_sha256 = format!("{:x}", sha2::Sha256::digest(&new_file_data));
-    let new_size = new_file_data.len() as u64;
+    let new_sha256 = prepared.sha256.clone();
+    let new_size = prepared.file_size;
 
     // Query existing packages
     let packages = list_packages(client, base_url).await.unwrap_or_else(|e| {
@@ -751,6 +774,10 @@ async fn run_replace(
     );
     println!();
     println!("  {}", "Replacement file:".bold());
+    println!("    {:>9}  {}", "Name:".cyan(), prepared.pkginfo.pkgname);
+    println!("    {:>9}  {}", "Version:".cyan(), prepared.pkginfo.pkgver);
+    println!("    {:>9}  {}", "Arch:".cyan(), prepared.pkginfo.arch);
+    println!("    {:>9}  {}", "Filename:".cyan(), prepared.filename);
     println!("    {:>9}  {}", "SHA256:".cyan(), new_sha256.bright_black());
     println!("    {:>9}  {}", "Size:".cyan(), new_size_str.bright_black());
     println!("{}", "=".repeat(50));
@@ -790,26 +817,11 @@ async fn run_replace(
 
     // Upload replacement
     tracing::info!("Uploading replacement package...");
-    let upload_result = upload_chunked(client, base_url, path, 1, 1).await;
+    let upload_result = upload_chunked(client, base_url, &prepared, 1, 1).await;
 
     match upload_result {
-        Ok(package) => {
+        Ok(_package) => {
             println!("\n{}", "✓ Package replaced successfully".green().bold());
-            println!();
-            println!("  {:>11}  {}", "Name:".cyan().bold(), package.name);
-            println!("  {:>11}  {}", "Version:".cyan().bold(), package.version);
-            println!("  {:>11}  {}", "Arch:".cyan().bold(), package.arch);
-            println!("  {:>11}  {}", "Repo:".cyan().bold(), package.repo);
-            println!(
-                "  {:>11}  {}",
-                "SHA256:".cyan().bold(),
-                package.sha256.bright_black()
-            );
-            println!(
-                "  {:>11}  {}",
-                "Size:".cyan().bold(),
-                format_size(package.size, SizeUnit::Binary).bright_black()
-            );
             println!();
         }
         Err(e) => {
@@ -1217,34 +1229,83 @@ async fn fetch_index_status(
         .map_err(|e| IndexCheckError::Retry(Box::new(e)))
 }
 
-/// Upload a package using the simple (non-chunked) API
-async fn upload_chunked(
-    client: &ApiClient,
-    base_url: &str,
+/// Read local package metadata and checksum before starting the upload.
+async fn prepare_upload(
     path: &Path,
     index: usize,
     total: usize,
-) -> Result<Package, Box<dyn std::error::Error>> {
+) -> Result<PreparedUpload, Box<dyn std::error::Error>> {
     let file_size = tokio::fs::metadata(path).await?.len();
-    let filename = path.file_name().unwrap().to_string_lossy().into_owned();
+    let filename = path
+        .file_name()
+        .ok_or("Package path has no filename")?
+        .to_string_lossy()
+        .into_owned();
 
-    // Check for signature file
     let sig_path = PathBuf::from(format!("{}.sig", path.display()));
-    let has_signature = sig_path.exists();
+    let signature_path = sig_path.exists().then_some(sig_path);
 
-    // Calculate SHA256 (optional but recommended)
     tracing::info!("[{}/{}] Calculating SHA256...", index, total);
     let file_data = tokio::fs::read(path).await?;
-    let sha256 = format!("{:x}", sha2::Sha256::digest(&file_data));
+    let sha256 = calculate_sha256(&file_data);
+    let pkginfo = extract_pkginfo(&file_data)?;
+
+    Ok(PreparedUpload {
+        path: path.to_path_buf(),
+        filename,
+        file_size,
+        sha256,
+        signature_path,
+        pkginfo,
+    })
+}
+
+/// Print the local package metadata before any bytes are uploaded.
+fn print_upload_metadata(info: &PreparedUpload, index: usize, total: usize) {
+    println!(
+        "\n{}",
+        format!("[{}/{}] Package metadata", index, total)
+            .cyan()
+            .bold()
+    );
+    println!();
+    println!("  {:>9}  {}", "Name:".cyan().bold(), info.pkginfo.pkgname);
+    println!("  {:>9}  {}", "Version:".cyan().bold(), info.pkginfo.pkgver);
+    println!("  {:>9}  {}", "Arch:".cyan().bold(), info.pkginfo.arch);
+    println!("  {:>9}  {}", "Filename:".cyan().bold(), info.filename);
+    println!(
+        "  {:>9}  {}",
+        "Size:".cyan().bold(),
+        format_size(info.file_size, SizeUnit::Binary).yellow()
+    );
+    println!(
+        "  {:>9}  {}",
+        "SHA256:".cyan().bold(),
+        info.sha256.bright_black()
+    );
+    println!();
+}
+
+/// Upload a package using the chunked API
+async fn upload_chunked(
+    client: &ApiClient,
+    base_url: &str,
+    package: &PreparedUpload,
+    index: usize,
+    total: usize,
+) -> Result<Package, Box<dyn std::error::Error>> {
+    let file_size = package.file_size;
+    let filename = package.filename.clone();
+    let has_signature = package.signature_path.is_some();
 
     // Initiate upload
     tracing::info!("[{}/{}] Initiating chunked upload...", index, total);
     // Cap chunk size to file size to avoid server validation errors
     let chunk_size = std::cmp::min(DEFAULT_CHUNK_SIZE, file_size as usize);
     let init_req = InitiateUploadRequest {
-        filename: filename.clone(),
+        filename,
         size: file_size,
-        sha256: Some(sha256),
+        sha256: Some(package.sha256.clone()),
         repo: None,
         arch: None,
         chunk_size: Some(chunk_size),
@@ -1285,7 +1346,7 @@ async fn upload_chunked(
     );
 
     // Upload chunks
-    let mut file = File::open(path).await?;
+    let mut file = File::open(&package.path).await?;
     let mut chunk_infos = Vec::new();
 
     for chunk_num in 1..=total_chunks {
@@ -1305,9 +1366,9 @@ async fn upload_chunked(
     progress.finish_with_message("Upload complete");
 
     // Upload signature if present
-    if has_signature {
+    if let Some(sig_path) = &package.signature_path {
         tracing::info!("[{}/{}] Uploading signature...", index, total);
-        let sig_data = tokio::fs::read(&sig_path).await?;
+        let sig_data = tokio::fs::read(sig_path).await?;
         let sig_url = format!("{}/api/packages/upload/{}/signature", base_url, upload_id);
 
         let response = client
@@ -1603,7 +1664,7 @@ fn format_expiry(unix_ts: i64) -> String {
 /// Print success message once an uploaded package is indexed.
 fn print_indexed_success(package: &Package, index: usize, total: usize) {
     println!(
-        "\n{}",
+        "{}",
         format!(
             "[{}/{}] ✓ {} is indexed and available for installation",
             index, total, package.name
@@ -1611,37 +1672,15 @@ fn print_indexed_success(package: &Package, index: usize, total: usize) {
         .green()
         .bold()
     );
-    println!();
 }
 
 /// Print success message for uploaded package
-fn print_upload_success(package: &Package, index: usize, total: usize) {
+fn print_upload_success(index: usize, total: usize) {
     println!(
         "\n{}",
         format!("[{}/{}] ✓ Package uploaded successfully", index, total)
             .green()
             .bold()
-    );
-    println!();
-    println!("  {:>9}  {}", "Name:".cyan().bold(), package.name);
-    println!("  {:>9}  {}", "Version:".cyan().bold(), package.version);
-    println!("  {:>9}  {}", "Arch:".cyan().bold(), package.arch);
-    println!("  {:>9}  {}", "Repo:".cyan().bold(), package.repo);
-    println!("  {:>9}  {}", "Filename:".cyan().bold(), package.filename);
-    println!(
-        "  {:>9}  {}",
-        "Size:".cyan().bold(),
-        format_size(package.size, SizeUnit::Binary).yellow()
-    );
-    println!(
-        "  {:>9}  {}",
-        "SHA256:".cyan().bold(),
-        package.sha256.bright_black()
-    );
-    println!(
-        "  {:>9}  {}",
-        "Created:".cyan().bold(),
-        package.created_at.format("%Y-%m-%d %H:%M:%S UTC")
     );
     println!();
 }
