@@ -1,6 +1,14 @@
 # Changelog
 
 - - -
+## v4.4.0 - 2026-12-27
+#### Features
+- (**ctl**) show upload metadata before uploading and trim indexed output spacing - (5ce1153) - Neale Swinnerton
+#### Bug Fixes
+- (**just**) pass --wait-for-indexed to sw1nn-pkg-ctl upload - (a34913a) - Neale Swinnerton
+
+- - -
+
 ## v4.3.0 - 2026-12-26
 #### Features
 - (**config**) raise default max payload size to 2GiB - (977f9b1) - Neale Swinnerton
