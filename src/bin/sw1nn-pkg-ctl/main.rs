@@ -1264,7 +1264,7 @@ async fn prepare_upload(
 fn print_upload_metadata(info: &PreparedUpload, index: usize, total: usize) {
     println!(
         "\n{}",
-        format!("[{}/{}] Package metadata", index, total)
+        format!("[{}/{}] Uploading package", index, total)
             .cyan()
             .bold()
     );
