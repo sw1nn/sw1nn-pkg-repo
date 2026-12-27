@@ -1,6 +1,14 @@
 # Changelog
 
 - - -
+## v4.4.1 - 2026-12-27
+#### Bug Fixes
+- (**ctl**) rename package metadata heading to Uploading package - (68a04f0) - Neale Swinnerton
+#### Tests
+- (**ctl**) cover upload failure exit codes - (6d2d8b8) - Neale Swinnerton
+
+- - -
+
 ## v4.4.0 - 2026-12-27
 #### Features
 - (**ctl**) show upload metadata before uploading and trim indexed output spacing - (5ce1153) - Neale Swinnerton
