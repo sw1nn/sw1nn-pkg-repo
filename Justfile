@@ -37,4 +37,4 @@ package:
     set -euo pipefail
     pkgver=$(sed -n 's/^pkgver=//p' packaging/arch/PKGBUILD)
     sw1nn-makepkg-chroot -C packaging/arch
-    sw1nn-pkg-ctl upload packaging/arch/*-"$pkgver"-*.pkg.tar.zst
+    sw1nn-pkg-ctl upload --wait-for-indexed packaging/arch/*-"$pkgver"-*.pkg.tar.zst
